@@ -144,7 +144,8 @@ jobs:
             windows-x64)
               # Take the compiler that CMake actually used (the runner has more
               # than one MSVC toolset), and the dumpbin next to it.
-              cl=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' build/CMakeCache.txt | tr -d '\r')
+              # (The Visual Studio generator does not put the compiler in CMakeCache.txt.)
+              cl=$(sed -n 's/^set(CMAKE_CXX_COMPILER "\(.*\)")/\1/p' build/CMakeFiles/*/CMakeCXXCompiler.cmake | head -n1 | tr -d '\r')
               clver=$(sed -n 's/^set(CMAKE_CXX_COMPILER_VERSION "\(.*\)")/\1/p' build/CMakeFiles/*/CMakeCXXCompiler.cmake | head -n1 | tr -d '\r')
               dumpbin="$(dirname "$cl")/dumpbin.exe"
               test -f "$dumpbin" || { echo "dumpbin not found next to $cl" >&2; exit 1; }
