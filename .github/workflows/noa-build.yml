@@ -142,14 +142,17 @@ jobs:
           } > "$info"
           case "$OS_ID" in
             windows-x64)
-              vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
-              dumpbin=$("$vswhere" -latest -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | head -n1 | tr -d '\r')
-              cl=$("$vswhere" -latest -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/cl.exe' | head -n1 | tr -d '\r')
+              # Take the compiler that CMake actually used (the runner has more
+              # than one MSVC toolset), and the dumpbin next to it.
+              cl=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' build/CMakeCache.txt | tr -d '\r')
+              clver=$(sed -n 's/^set(CMAKE_CXX_COMPILER_VERSION "\(.*\)")/\1/p' build/CMakeFiles/*/CMakeCXXCompiler.cmake | head -n1 | tr -d '\r')
+              dumpbin="$(dirname "$cl")/dumpbin.exe"
+              test -f "$dumpbin" || { echo "dumpbin not found next to $cl" >&2; exit 1; }
               imports=$("$dumpbin" -nologo -dependents "$bin" | tr -d '\r' | sed -n 's/^[[:space:]]*\([^[:space:]]*\.[dD][lL][lL]\)[[:space:]]*$/\1/p' | LC_ALL=C sort | tr '\n' ' ')
               {
                 echo "cmake_configure: cmake -G \"Visual Studio 17 2022\" -A x64 -DCMAKE_BUILD_TYPE=Release -S . -B build; cmake --build build --target swanstation_libretro --config Release"
-                echo "compiler: $("$cl" 2>&1 | head -n1 | tr -d '\r')"
-                echo "msvc_tools: $(echo "$cl" | sed -n 's#.*/MSVC/\([^/]*\)/.*#\1#p')"
+                echo "compiler: MSVC $clver"
+                echo "compiler_path: $cl"
                 echo "dll_imports: $imports"
               } >> "$info"
               for d in $imports; do
