@@ -1,0 +1,191 @@
+name: NOA build
+
+# NOA System: build this core for windows-x64, linux-x64 and macos-arm64
+# from the given source commits (microom/RetroPiFreak issue #947).
+# Uses CMake, like the current NOA packages and the upstream buildbot
+# (MSVC on Windows). Each build is uploaded as an Actions artifact with
+# a BUILDINFO.txt. No release is made here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_refs:
+        description: "Source commits to build (full 40-hex SHAs, separated by spaces)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      refs: ${{ steps.refs.outputs.refs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: refs
+        env:
+          SOURCE_REFS: ${{ inputs.source_refs }}
+        run: |
+          set -eu
+          json='['
+          sep=''
+          for r in $SOURCE_REFS; do
+            case "$r" in
+              *[!0-9a-f]*) echo "not a lowercase hex SHA: $r" >&2; exit 1 ;;
+            esac
+            [ "${#r}" -eq 40 ] || { echo "not 40 hex digits: $r" >&2; exit 1; }
+            git cat-file -e "$r^{commit}" || { echo "commit not in this repository: $r" >&2; exit 1; }
+            json="$json$sep\"$r\""
+            sep=','
+          done
+          [ -n "$sep" ] || { echo "no source_refs" >&2; exit 1; }
+          echo "refs=$json]" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.plan.outputs.refs) }}
+        os: [windows-x64, linux-x64, macos-arm64]
+        include:
+          - os: windows-x64
+            runner: windows-2022
+            file: swanstation_libretro.dll
+          - os: linux-x64
+            runner: ubuntu-24.04
+            file: swanstation_libretro.so
+          - os: macos-arm64
+            runner: macos-15
+            file: swanstation_libretro.dylib
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: src
+          persist-credentials: false
+
+      # Use Xcode 16.0 (macOS SDK 15.0), the SDK of the current NOA package.
+      - name: Select Xcode 16.0
+        if: matrix.os == 'macos-arm64'
+        run: |
+          set -eu
+          ls -d /Applications/Xcode_*.app
+          test -d /Applications/Xcode_16.0.app || { echo "Xcode 16.0 is not on this runner" >&2; exit 1; }
+          echo "DEVELOPER_DIR=/Applications/Xcode_16.0.app/Contents/Developer" >> "$GITHUB_ENV"
+
+      - name: Build
+        working-directory: src
+        env:
+          OS_ID: ${{ matrix.os }}
+          FILE: ${{ matrix.file }}
+        run: |
+          set -eux
+          # library_version is "1.0.0 <short hash>"; keep 7 digits like the current packages.
+          git config core.abbrev 7
+          case "$OS_ID" in
+            windows-x64)
+              cmake -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -S . -B build
+              cmake --build build --target swanstation_libretro --config Release
+              ;;
+            linux-x64)
+              cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+              cmake --build build --target swanstation_libretro -j"$(nproc)"
+              ;;
+            macos-arm64)
+              export MACOSX_DEPLOYMENT_TARGET=10.15
+              cmake -DCMAKE_BUILD_TYPE=Release -S . -B build \
+                -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_APPLE_SILICON_PROCESSOR=arm64 -DCMAKE_SYSTEM_PROCESSOR=arm64
+              cmake --build build --target swanstation_libretro --config Release -j"$(sysctl -n hw.ncpu)"
+              ;;
+          esac
+          test -f "build/$FILE"
+
+      - name: Check and record
+        id: rec
+        working-directory: src
+        env:
+          OS_ID: ${{ matrix.os }}
+          FILE: ${{ matrix.file }}
+          SOURCE_REF: ${{ matrix.ref }}
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+          head=$(git rev-parse HEAD)
+          [ "$head" = "$SOURCE_REF" ] || { echo "checked out $head, not $SOURCE_REF" >&2; exit 1; }
+          bin="build/$FILE"
+          out="$GITHUB_WORKSPACE/out"
+          mkdir -p "$out"
+          cp "$bin" "$out/"
+          info="$out/BUILDINFO.txt"
+          {
+            echo "source_commit: $head"
+            echo "workflow_commit: $WORKFLOW_SHA"
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT)"
+            echo "platform: $OS_ID"
+            echo "runner_image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            echo "file: $FILE"
+            echo "bytes: $(wc -c < "$bin" | tr -d ' ')"
+            echo "sha256: $(sha256 "$bin")"
+            echo "cmake: $(cmake --version | head -n1)"
+          } > "$info"
+          case "$OS_ID" in
+            windows-x64)
+              vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+              dumpbin=$("$vswhere" -latest -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | head -n1 | tr -d '\r')
+              cl=$("$vswhere" -latest -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/cl.exe' | head -n1 | tr -d '\r')
+              imports=$("$dumpbin" -nologo -dependents "$bin" | tr -d '\r' | sed -n 's/^[[:space:]]*\([^[:space:]]*\.[dD][lL][lL]\)[[:space:]]*$/\1/p' | LC_ALL=C sort | tr '\n' ' ')
+              {
+                echo "cmake_configure: cmake -G \"Visual Studio 17 2022\" -A x64 -DCMAKE_BUILD_TYPE=Release -S . -B build; cmake --build build --target swanstation_libretro --config Release"
+                echo "compiler: $("$cl" 2>&1 | head -n1 | tr -d '\r')"
+                echo "msvc_tools: $(echo "$cl" | sed -n 's#.*/MSVC/\([^/]*\)/.*#\1#p')"
+                echo "dll_imports: $imports"
+              } >> "$info"
+              for d in $imports; do
+                echo "$d" | grep -Eq '^(KERNEL32\.dll|MSVCP140\.dll|VCRUNTIME140\.dll|VCRUNTIME140_1\.dll|api-ms-win-crt-[a-z]+-l1-1-0\.dll)$' \
+                  || { cat "$info"; echo "unexpected DLL import: $d" >&2; exit 1; }
+              done
+              ;;
+            linux-x64)
+              {
+                echo "cmake_configure: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release; cmake --build build --target swanstation_libretro"
+                echo "compiler: $(gcc --version | head -n1)"
+                echo "needed: $(readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')"
+                echo "max_glibc: $(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)"
+                echo "max_glibcxx: $(objdump -T "$bin" | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -n1)"
+              } >> "$info"
+              ;;
+            macos-arm64)
+              {
+                echo "cmake_configure: MACOSX_DEPLOYMENT_TARGET=10.15 cmake -DCMAKE_BUILD_TYPE=Release -S . -B build -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_APPLE_SILICON_PROCESSOR=arm64 -DCMAKE_SYSTEM_PROCESSOR=arm64; cmake --build build --target swanstation_libretro --config Release"
+                echo "compiler: $(clang --version | head -n1)"
+                echo "xcode: $(xcodebuild -version | tr '\n' ' ')"
+                echo "sdk: $(xcrun --sdk macosx --show-sdk-version)"
+                echo "lipo: $(lipo -info "$bin")"
+                echo "minos: $(otool -l "$bin" | awk '/LC_BUILD_VERSION/ {f=1} f && /minos/ {print $2; exit}')"
+                echo "install_name: $(otool -D "$bin" | tail -n +2)"
+                echo "linked: $(otool -L "$bin" | tail -n +2 | awk '{print $1}' | tr '\n' ' ')"
+                echo "codesign: $(codesign -dv "$bin" 2>&1 | grep -E '^(Signature|CodeDirectory)' | tr '\n' ' ')"
+              } >> "$info"
+              lipo -info "$bin" | grep -q arm64 || { echo "not arm64" >&2; exit 1; }
+              ;;
+          esac
+          cat "$info"
+          echo "short=${SOURCE_REF:0:12}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swanstation-${{ matrix.os }}-${{ steps.rec.outputs.short }}
+          path: out/
+          if-no-files-found: error
