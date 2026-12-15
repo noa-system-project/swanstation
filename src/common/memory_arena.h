@@ -3,6 +3,16 @@
 #include <limits>
 #include <optional>
 
+// NOA System (noa-system-project/RetroPiFreak#929): iOS / iPadOS apps run in a sandbox that refuses POSIX shared
+// memory (shm_open fails with EPERM). There the arena is one anonymous private mapping, and a view is a pointer into it.
+// Only the plain RAM view is supported (no fastmem mirrors or fixed addresses, which are used by the recompiler only).
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#define MEMORY_ARENA_ANONYMOUS 1
+#endif
+#endif
+
 namespace Common {
 class MemoryArena
 {
@@ -53,6 +63,9 @@ public:
   static bool SetPageProtection(void* address, size_t length, bool readable, bool writable, bool executable);
 
 private:
+#if defined(MEMORY_ARENA_ANONYMOUS)
+  void* m_anonymous_base = nullptr;
+#endif
 #if defined(_WIN32)
   void* m_file_handle = nullptr;
 #elif defined(__linux__) || defined(ANDROID) || defined(__APPLE__) || defined(__FreeBSD__)

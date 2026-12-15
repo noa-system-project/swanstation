@@ -68,7 +68,10 @@ MemoryArena::~MemoryArena()
 void* MemoryArena::FindBaseAddressForMapping(size_t size)
 {
   void* base_address;
-#if defined(_WIN32)
+#if defined(MEMORY_ARENA_ANONYMOUS)
+  (void)size;
+  base_address = nullptr; // no fastmem mappings on iOS
+#elif defined(_WIN32)
   base_address = VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_READWRITE);
   if (base_address)
     VirtualFree(base_address, 0, MEM_RELEASE);
@@ -95,7 +98,9 @@ void* MemoryArena::FindBaseAddressForMapping(size_t size)
 
 bool MemoryArena::IsValid() const
 {
-#if defined(_WIN32)
+#if defined(MEMORY_ARENA_ANONYMOUS)
+  return m_anonymous_base != nullptr;
+#elif defined(_WIN32)
   return m_file_handle != nullptr;
 #else
   return m_shmem_fd >= 0;
@@ -123,9 +128,29 @@ bool MemoryArena::Create(size_t size, bool writable, bool executable)
   if (IsValid())
     Destroy();
 
+#if defined(MEMORY_ARENA_ANONYMOUS)
+  if (executable)
+  {
+    Log_ErrorPrintf("An executable arena is not available on iOS");
+    return false;
+  }
+  void* base = mmap(nullptr, size, PROT_READ | (writable ? PROT_WRITE : 0), MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (base == MAP_FAILED)
+  {
+    Log_ErrorPrintf("mmap(%zu) for the arena failed: %d", size, errno);
+    return false;
+  }
+  m_anonymous_base = base;
+  m_size = size;
+  m_writable = writable;
+  m_executable = false;
+  return true;
+#else
   const std::string file_mapping_name(GetFileMappingName());
+#endif
 
-#if defined(_WIN32)
+#if defined(MEMORY_ARENA_ANONYMOUS)
+#elif defined(_WIN32)
   const DWORD protect = (writable ? (executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE) : PAGE_READONLY);
   m_file_handle = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, protect, static_cast<uint32_t>(size >> 16 >> 16), static_cast<uint32_t>(size),
                                      file_mapping_name.c_str());
@@ -209,7 +234,13 @@ bool MemoryArena::Create(size_t size, bool writable, bool executable)
 
 void MemoryArena::Destroy()
 {
-#if defined(_WIN32)
+#if defined(MEMORY_ARENA_ANONYMOUS)
+  if (m_anonymous_base)
+  {
+    munmap(m_anonymous_base, m_size);
+    m_anonymous_base = nullptr;
+  }
+#elif defined(_WIN32)
   if (m_file_handle)
   {
     CloseHandle(m_file_handle);
@@ -247,7 +278,13 @@ void* MemoryArena::CreateViewPtr(size_t offset, size_t size, bool writable, bool
                                  void* fixed_address /*= nullptr*/)
 {
   void* base_pointer;
-#if defined(_WIN32)
+#if defined(MEMORY_ARENA_ANONYMOUS)
+  // A view is a pointer into the one mapping (no second address for the same memory, no fixed address, no exec).
+  if (!m_anonymous_base || fixed_address != nullptr || executable || (writable && !m_writable) || offset > m_size ||
+      size > m_size - offset)
+    return nullptr;
+  base_pointer = static_cast<uint8_t*>(m_anonymous_base) + offset;
+#elif defined(_WIN32)
   const DWORD desired_access = FILE_MAP_READ | (writable ? FILE_MAP_WRITE : 0) | (executable ? FILE_MAP_EXECUTE : 0);
   base_pointer =
     MapViewOfFileEx(m_file_handle, desired_access, static_cast<uint32_t>(offset >> 16 >> 16), static_cast<uint32_t>(offset), size, fixed_address);
@@ -268,7 +305,11 @@ void* MemoryArena::CreateViewPtr(size_t offset, size_t size, bool writable, bool
 
 bool MemoryArena::FlushViewPtr(void* address, size_t size)
 {
-#if defined(_WIN32)
+#if defined(MEMORY_ARENA_ANONYMOUS)
+  (void)address;
+  (void)size;
+  return true; // private memory, nothing to flush
+#elif defined(_WIN32)
   return FlushViewOfFile(address, size);
 #elif defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
   return (msync(address, size, 0) >= 0);
@@ -280,7 +321,10 @@ bool MemoryArena::FlushViewPtr(void* address, size_t size)
 bool MemoryArena::ReleaseViewPtr(void* address, size_t size)
 {
   bool result;
-#if defined(_WIN32)
+#if defined(MEMORY_ARENA_ANONYMOUS)
+  (void)size;
+  result = (address != nullptr); // the mapping is released in Destroy()
+#elif defined(_WIN32)
   result = static_cast<bool>(UnmapViewOfFile(address));
 #elif defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
   result = (munmap(address, size) >= 0);
